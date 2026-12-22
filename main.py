@@ -8,7 +8,11 @@ Pin it:      click "Create desktop shortcut" inside the app, then right-click th
               or just drag the shortcut onto the taskbar.)
 
 Everything it needs (yt-dlp, ffmpeg, a JavaScript runtime) is installed
-automatically the first time you press Download.
+automatically the first time you press Download. yt-dlp is also kept up to
+date automatically, because YouTube changes often.
+
+If YouTube says "Sign in to confirm you're not a bot", pick your browser in the
+"Browser login" box. The app then borrows your YouTube login from that browser.
 """
 
 import importlib
@@ -20,6 +24,7 @@ import subprocess
 import sys
 import sysconfig
 import threading
+import time
 import tkinter as tk
 from tkinter import filedialog, ttk
 
@@ -35,6 +40,10 @@ SCRIPT_DIR = os.path.dirname(SCRIPT_PATH)
 DEFAULT_DIR = os.path.join(os.path.expanduser("~"), "Videos", "YouTube Downloads")
 SETTINGS_FILE = os.path.join(os.path.expanduser("~"), ".yt_downloader_gui.json")
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+UPDATE_EVERY_DAYS = 3
+
+NO_BROWSER = "None"
+BROWSERS = [NO_BROWSER, "Firefox", "Chrome", "Edge", "Brave", "Opera", "Vivaldi"]
 
 # Make the taskbar treat this as its own app (needed for clean pinning) + sharp text
 if os.name == "nt":
@@ -64,6 +73,21 @@ def save_settings(data):
             json.dump(data, f)
     except Exception:  # noqa: BLE001
         pass
+
+
+def update_settings(**changes):
+    """Change some settings without wiping the others."""
+    data = load_settings()
+    data.update(changes)
+    save_settings(data)
+
+
+def update_due():
+    last = load_settings().get("last_update", 0)
+    try:
+        return (time.time() - float(last)) > UPDATE_EVERY_DAYS * 86400
+    except Exception:  # noqa: BLE001
+        return True
 
 
 def refresh_paths():
@@ -166,6 +190,26 @@ def fmt_speed(bytes_per_sec):
     return f"{bytes_per_sec / 1_000_000:.1f} MB/s"
 
 
+def friendly_error(msg, browser):
+    """Turn yt-dlp's long error text into something a human can act on."""
+    low = msg.lower()
+
+    if "sign in to confirm" in low or "not a bot" in low:
+        if browser:
+            return (f"YouTube still wants a sign-in. Make sure you're logged in to "
+                    f"YouTube in {browser}, close {browser} completely, then try again. "
+                    f"(Firefox is the most reliable choice.)")
+        return ("YouTube wants to verify you're not a bot. Choose your browser in "
+                "\"Browser login\" (Firefox works best), make sure you're logged in to "
+                "YouTube there, then press Download again. Turning off a VPN can also help.")
+
+    if browser and ("cookie" in low or "dpapi" in low or "decrypt" in low):
+        return (f"Couldn't read the login from {browser}. Close {browser} completely and "
+                f"try again, or choose Firefox (Chrome and Edge often block this).")
+
+    return msg
+
+
 # ---------------------------------------------------------------------------
 # The GUI
 # ---------------------------------------------------------------------------
@@ -181,10 +225,13 @@ class App:
 
         settings = load_settings()
         self.folder = tk.StringVar(value=settings.get("folder", DEFAULT_DIR))
+        saved_browser = settings.get("browser", NO_BROWSER)
+        self.browser = tk.StringVar(
+            value=saved_browser if saved_browser in BROWSERS else NO_BROWSER)
         self.url = tk.StringVar()
 
         root.title(APP_NAME)
-        root.geometry("580x330")
+        root.geometry("580x385")
         root.resizable(False, False)
         root.configure(bg=self.BG)
         try:
@@ -214,24 +261,33 @@ class App:
 
         ttk.Label(frame, text="Save to").grid(row=2, column=0, sticky="w")
         ttk.Entry(frame, textvariable=self.folder, font=("Segoe UI", 10)).grid(
-            row=3, column=0, sticky="ew", pady=(2, 12), ipady=3)
+            row=3, column=0, sticky="ew", pady=(2, 10), ipady=3)
         ttk.Button(frame, text="Browse...", command=self.browse).grid(
-            row=3, column=1, padx=(8, 0), pady=(2, 12))
+            row=3, column=1, padx=(8, 0), pady=(2, 10))
+
+        # Browser login (only needed when YouTube asks "confirm you're not a bot")
+        login = ttk.Frame(frame)
+        login.grid(row=4, column=0, columnspan=2, sticky="w", pady=(0, 12))
+        ttk.Label(login, text="Browser login (fixes \"not a bot\" errors):").pack(side="left")
+        self.browser_box = ttk.Combobox(login, textvariable=self.browser, values=BROWSERS,
+                                        state="readonly", width=10, font=("Segoe UI", 10))
+        self.browser_box.pack(side="left", padx=(8, 0))
+        self.browser_box.bind("<<ComboboxSelected>>", self.on_browser_change)
 
         self.btn = ttk.Button(frame, text="Download MP4", style="Big.TButton",
                               command=self.start)
-        self.btn.grid(row=4, column=0, columnspan=2, sticky="ew")
+        self.btn.grid(row=5, column=0, columnspan=2, sticky="ew")
 
         self.bar = ttk.Progressbar(frame, mode="determinate", maximum=100)
-        self.bar.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(12, 4))
+        self.bar.grid(row=6, column=0, columnspan=2, sticky="ew", pady=(12, 4))
 
         self.status = tk.Label(frame, text="Paste a YouTube link and press Download.",
                                bg=self.BG, fg="#444", font=("Segoe UI", 9),
                                wraplength=530, justify="left", anchor="w")
-        self.status.grid(row=6, column=0, columnspan=2, sticky="w")
+        self.status.grid(row=7, column=0, columnspan=2, sticky="w")
 
         bottom = ttk.Frame(frame)
-        bottom.grid(row=7, column=0, columnspan=2, sticky="w", pady=(10, 0))
+        bottom.grid(row=8, column=0, columnspan=2, sticky="w", pady=(10, 0))
         ttk.Button(bottom, text="Open folder", command=self.open_folder).pack(side="left")
         ttk.Button(bottom, text="Create desktop shortcut (to pin)",
                    command=self.create_shortcut).pack(side="left", padx=8)
@@ -253,6 +309,9 @@ class App:
     def set_status(self, text, color="#444"):
         self.status.config(text=text, fg=color)
 
+    def on_browser_change(self, _event=None):
+        update_settings(browser=self.browser.get())
+
     def paste(self):
         try:
             self.url.set(self.root.clipboard_get().strip())
@@ -263,7 +322,7 @@ class App:
         chosen = filedialog.askdirectory(initialdir=self.folder.get() or DEFAULT_DIR)
         if chosen:
             self.folder.set(os.path.normpath(chosen))
-            save_settings({"folder": self.folder.get()})
+            update_settings(folder=self.folder.get())
 
     def open_folder(self):
         folder = self.folder.get().strip() or DEFAULT_DIR
@@ -344,6 +403,7 @@ Write-Output $lnk
             self.indeterminate = False
         self.busy = False
         self.btn.config(state="normal")
+        self.browser_box.config(state="readonly")
 
     # ----- download ----------------------------------------------------------
     def start(self):
@@ -361,13 +421,17 @@ Write-Output $lnk
         except Exception as e:  # noqa: BLE001
             self.set_status(f"Can't use that folder: {e}", "#b00020")
             return
-        save_settings({"folder": folder})
+        browser = self.browser.get()
+        browser = None if browser == NO_BROWSER else browser
+        update_settings(folder=folder, browser=self.browser.get())
 
         self.busy = True
         self.btn.config(state="disabled")
+        self.browser_box.config(state="disabled")
         self.bar["value"] = 0
         self.set_status("Starting...")
-        threading.Thread(target=self.worker, args=(url, folder), daemon=True).start()
+        threading.Thread(target=self.worker, args=(url, folder, browser),
+                         daemon=True).start()
 
     def ensure_ready(self):
         if self.env:
@@ -377,6 +441,15 @@ Write-Output $lnk
         if not (can_import("yt_dlp") and can_import("yt_dlp_ejs")):
             self.post("status", "First-time setup: installing yt-dlp (about a minute)...")
             pip_install("yt-dlp[default]")
+            update_settings(last_update=time.time())
+        elif update_due():
+            # YouTube changes constantly; an old yt-dlp is the #1 cause of errors.
+            self.post("status", "Checking for yt-dlp updates...")
+            try:
+                pip_install("yt-dlp[default]")
+                update_settings(last_update=time.time())
+            except Exception:  # noqa: BLE001
+                pass  # offline or pip hiccup: carry on with what we have
 
         report = lambda msg: self.post("status", msg)  # noqa: E731
         self.env = {
@@ -385,7 +458,7 @@ Write-Output $lnk
         }
         return self.env
 
-    def worker(self, url, folder):
+    def worker(self, url, folder, browser):
         try:
             env = self.ensure_ready()
             import yt_dlp
@@ -437,6 +510,8 @@ Write-Output $lnk
                     opts["merge_output_format"] = "mp4"
                 if fmt:
                     opts["format"] = fmt
+                if browser:
+                    opts["cookiesfrombrowser"] = (browser.lower(),)
 
                 try:
                     self.post("status", "Fetching video info...")
@@ -458,10 +533,10 @@ Write-Output $lnk
             if "format is not available" in msg.lower() and not env["js"]:
                 msg += ("\n\nNo JavaScript runtime was found. Open a terminal, run "
                         "'winget install DenoLand.Deno', then restart this app.")
-            self.post("error", msg)
+            self.post("error", friendly_error(msg, browser))
 
         except Exception as e:  # noqa: BLE001
-            self.post("error", str(e))
+            self.post("error", friendly_error(str(e), browser))
 
 
 def main():
